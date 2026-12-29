@@ -1,0 +1,68 @@
+name: Test ping record
+
+# Writes a ping record the way AutoGPT's Discord release job does
+# (.github/workflows/scripts/release_discord_post.py in AutoGPT), so the
+# Reddit app's test install can read one. Run it by hand from the Actions tab
+# or with `gh workflow run`.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release's tag
+        required: true
+        type: string
+      status:
+        description: The status to write
+        required: true
+        default: pinged
+        type: choice
+        options:
+          - pinged
+          - unpinged
+          - none
+      record:
+        description: An existing record's id, to add the status to it instead of making a new record
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - name: Write the record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          STATUS: ${{ inputs.status }}
+          RECORD: ${{ inputs.record }}
+          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Not a tag: $TAG"; exit 1; }
+          if [[ -n "$RECORD" ]]; then
+            [[ "$RECORD" =~ ^[0-9]+$ ]] || { echo "Not a record id: $RECORD"; exit 1; }
+            id="$RECORD"
+          else
+            release_id=$(gh api "repos/$REPO/releases/tags/$TAG" --jq .id)
+            id=$(jq -n --arg ref "$TAG" --argjson rid "$release_id" '{
+                ref: $ref, task: "discord-release-ping", environment: "discord-announcements-record",
+                payload: {release_id: $rid}, auto_merge: false, required_contexts: [],
+                transient_environment: false, production_environment: false,
+                description: "Role ping for this release"}' |
+              gh api -X POST "repos/$REPO/deployments" --input - --jq .id)
+            echo "Record $id for $TAG, release $release_id"
+          fi
+          case "$STATUS" in
+            pinged) words="v1 pinged $(printf '1%017d' "$(date +%s)")" ;;
+            unpinged) words="v1 unpinged" ;;
+            none) echo "No status written"; exit 0 ;;
+          esac
+          jq -n --arg d "$words" --arg log "$LOG_URL" \
+              '{state: "inactive", description: $d, auto_inactive: false, log_url: $log}' |
+            gh api -X POST "repos/$REPO/deployments/$id/statuses" --input - --jq '"Status \(.id) on record '"$id"': \(.description)"'
